@@ -36,3 +36,4 @@
 | [0026](0026-ignore-is-a-display-filter.md) | `ignore` は表示のフィルタ。枠を数える前に外す |
 | [0027](0027-release-automation.md) | リリースは Release PR のマージが引き金。タグは CI が打つ（0021 の続き） |
 | [0028](0028-preview-parks-the-brew-daemon.md) | 常駐の入口は brew ひとつ。手元のコードを起こすときは退避する（0021 の続き） |
+| [0029](0029-settle-stale-state-from-transcript.md) | hook を取りこぼした状態は transcript の鮮度で均す（表示だけ）（0001 の続き） |

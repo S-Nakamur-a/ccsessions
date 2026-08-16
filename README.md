@@ -61,6 +61,8 @@ compact_flock = "auto"   # shrink the flock once sessions no longer fit
 done_ttl_secs = 180      # how long until done turns into idle
 session_ttl_secs = 28800 # remove a creature after this long without an update
                          # (a safety net; see below)
+stale_after_secs = 900   # show working/waiting sessions as idle once their
+                         # transcript has been quiet this long (see below)
 max_sessions = 12
 detect_errors = false    # on Stop, also read the transcript to detect an error exit
                          # (best-effort)
@@ -181,11 +183,41 @@ confirmed, we always err on the side of "alive". Anything that is removed is rec
 </details>
 
 <details>
+<summary>When a hook goes missing (`stale_after_secs`)</summary>
+
+Hooks are the source of truth, and now and then one does not arrive — a subagent's
+`SubagentStop` is the usual suspect. The state then stays wrong until the next hook, and the
+next `Stop` only comes once the main thread speaks again. Measured on a real machine, one
+session sat on "agents running" for about three hours with eight teammates that had long
+since finished.
+
+So before drawing, the daemon checks the modification time of the session's transcript —
+`~/.claude/projects/<project>/<session>.jsonl` for the main thread, and the `subagents/`
+directory next to it for the agents. **The contents are never read, only the timestamps.**
+A session claiming to be working or waiting on agents while nothing has been written for
+`stale_after_secs` (15 minutes by default) is shown as idle, and its leftover agents are
+dropped. If the agents went quiet but the main thread is still writing, it goes back to
+"working" instead.
+
+Nothing is written back — the session file keeps whatever the hooks put there, and the next
+hook restores the display. `Needs you` is never touched: a session waiting on you is
+*supposed* to be quiet, and settling it would hide the one state you care about.
+
+Raise `stale_after_secs` if long-running tools make sessions look idle; raise it all the way
+to `session_ttl_secs` to turn the whole thing off. Corrections are logged to
+`~/Library/Logs/ccsessions/ccsessionsd.log` as `settled session ... — wait_agent -> working`.
+
+This caps how long a dropped hook can lie, but it does not reconstruct the truth: a session
+stuck on `Needs you` stays stuck, because that state is indistinguishable from a genuine wait.
+
+</details>
+
+<details>
 <summary>Known limitations</summary>
 
 | Symptom | Cause | Workaround |
 |---|---|---|
-| The state stays "working" after you interrupt a turn with ESC | An interrupt sends neither `Stop` nor `StopFailure` | Send the next prompt and it recovers |
+| The state stays "working" after you interrupt a turn with ESC | An interrupt sends neither `Stop` nor `StopFailure` | Send the next prompt and it recovers (or wait for `stale_after_secs`, after which it shows as idle) |
 | Errors (red `×`) almost never show up | API errors are caught via `StopFailure`, but other failures are invisible to hooks | — |
 | The agent rows on the hover card have no role labels | The payload gives us no way to match `agent_id` against the Agent tool's `description` | — |
 | The badge tops out at 32 | A deliberate limit — `MAX_AGENTS` in `event.rs` | — |

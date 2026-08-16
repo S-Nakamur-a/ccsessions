@@ -103,6 +103,9 @@ pub fn run(args: &[String]) -> i32 {
             // セッションではないので、その生死をセッションの生死とみなせない。
             // pid 無し ＝「持ち主不明」で、TTL だけで掃除される（`session.rs`）。
             pid: None,
+            // transcript も無い ＝ `settle` の判定対象外。`set` で差し込んだ
+            // 状態が transcript の鮮度で勝手に均されては debug に使えない。
+            transcript_path: None,
         }
     });
     session.set_state(state, now);

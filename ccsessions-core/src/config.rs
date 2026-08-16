@@ -221,6 +221,7 @@ pub struct Config {
     pub dock_y: Option<f64>,
     done_ttl_ms: u64,
     session_ttl_ms: u64,
+    stale_after_ms: u64,
     pub max_sessions: usize,
     pub detect_errors: bool,
     /// 一覧に出さないセッションの条件（書き方と設計は `ignore` モジュールの doc）。
@@ -236,6 +237,13 @@ impl Config {
         self.session_ttl_ms
     }
 
+    /// transcript がこれだけ動かなければ「もう動いていない」と見なす
+    /// （`Session::settle`）。`session_ttl_ms` 以上にすると、掃除される方が先に
+    /// 来るので実質 off になる。
+    pub fn stale_after_ms(&self) -> u64 {
+        self.stale_after_ms
+    }
+
     /// `ccsessions config set done_ttl_secs <n>` から呼ばれる想定。TOML の単位
     /// （秒）を受けて内部表現（ms）に変換する。
     pub fn set_done_ttl_secs(&mut self, secs: u64) {
@@ -246,12 +254,20 @@ impl Config {
         self.session_ttl_ms = secs.saturating_mul(1000);
     }
 
+    pub fn set_stale_after_secs(&mut self, secs: u64) {
+        self.stale_after_ms = secs.saturating_mul(1000);
+    }
+
     fn done_ttl_secs(&self) -> u64 {
         self.done_ttl_ms / 1000
     }
 
     fn session_ttl_secs(&self) -> u64 {
         self.session_ttl_ms / 1000
+    }
+
+    fn stale_after_secs(&self) -> u64 {
+        self.stale_after_ms / 1000
     }
 }
 
@@ -271,6 +287,11 @@ const DEFAULT_BAR_ALIGN: &str = "auto";
 const DEFAULT_COMPACT_FLOCK: &str = "auto";
 const DEFAULT_DONE_TTL_SECS: u64 = 180;
 const DEFAULT_SESSION_TTL_SECS: u64 = 28_800;
+/// 既定 15 分。1 回のツール実行の最中は transcript に何も書かれないので、その最長を
+/// 跨げる長さが要る。`Bash` の timeout 上限（10 分）を根拠にしているが、**これは
+/// Bash に限った話で、MCP のツールなど他の経路では確かめていない**。長いツールで
+/// 誤ってアイドルに見えるなら伸ばせるよう、設定に出してある。
+const DEFAULT_STALE_AFTER_SECS: u64 = 900;
 const DEFAULT_MAX_SESSIONS: usize = 12;
 /// 既定 `false`。エラー検出は `StopFailure` hook に一本化した。
 ///
@@ -296,6 +317,7 @@ pub fn builtin_default() -> Config {
         dock_y: None,
         done_ttl_ms: DEFAULT_DONE_TTL_SECS * 1000,
         session_ttl_ms: DEFAULT_SESSION_TTL_SECS * 1000,
+        stale_after_ms: DEFAULT_STALE_AFTER_SECS * 1000,
         max_sessions: DEFAULT_MAX_SESSIONS,
         detect_errors: DEFAULT_DETECT_ERRORS,
         ignore: IgnoreRules::default(),
@@ -351,6 +373,7 @@ bar_align = "{bar_align}"          # "auto" | "center" | "left-of-notch" | "righ
 compact_flock = "{compact_flock}"  # "auto" (shrink once they no longer fit) | "always" | "never"
 done_ttl_secs = {done_ttl_secs}
 session_ttl_secs = {session_ttl_secs}
+stale_after_secs = {stale_after_secs}  # show working/waiting sessions as idle once their transcript has been quiet this long
 max_sessions = {max_sessions}
 detect_errors = {detect_errors}
 "#,
@@ -364,6 +387,7 @@ detect_errors = {detect_errors}
         compact_flock = c.compact_flock.as_str(),
         done_ttl_secs = c.done_ttl_secs(),
         session_ttl_secs = c.session_ttl_secs(),
+        stale_after_secs = c.stale_after_secs(),
         max_sessions = c.max_sessions,
         detect_errors = c.detect_errors,
     );
@@ -599,6 +623,22 @@ static FIELDS: &[FieldSpec] = &[
             ),
         },
         FieldSpec {
+            key: "stale_after_secs",
+            label: l("無音 → アイドル", "Quiet → idle"),
+            kind: FieldKind::Int {
+                // 下限を 60 秒にしてあるのは、これより短いと普通のツール実行の
+                // 最中に「アイドル」へ落ちるため。上限は session_ttl_secs と同じ
+                // 上限で、そこまで伸ばせば掃除の方が先に来る ＝ 実質 off。
+                min: 60,
+                max: 604_800,
+                unit: l("秒", "s"),
+            },
+            help: l(
+                "transcript がこれだけ動かなければ、作業中・エージェント待ちをアイドルとして見せる。hook の取りこぼしで固まった表示の頭打ち。長いツールで誤ってアイドルになるなら伸ばす。",
+                "Show working / waiting sessions as idle once their transcript has been quiet this long. It caps how long a dropped hook can keep the display wrong. Raise it if long-running tools make sessions look idle.",
+            ),
+        },
+        FieldSpec {
             key: "session_ttl_secs",
             label: l("セッションの保険 TTL", "Session safety-net TTL"),
             kind: FieldKind::Int {
@@ -688,6 +728,7 @@ pub fn field_value(cfg: &Config, key: &str) -> Option<String> {
         "compact_flock" => cfg.compact_flock.as_str().to_string(),
         "done_ttl_secs" => cfg.done_ttl_secs().to_string(),
         "session_ttl_secs" => cfg.session_ttl_secs().to_string(),
+        "stale_after_secs" => cfg.stale_after_secs().to_string(),
         "max_sessions" => cfg.max_sessions.to_string(),
         "detect_errors" => cfg.detect_errors.to_string(),
         // 原文を返す（`IgnorePattern` の doc — 展開後を返すと保存のたびに化ける）。
@@ -756,6 +797,7 @@ pub fn set_field(
         }
         "done_ttl_secs" => cfg.set_done_ttl_secs(parse_int(key, value)?),
         "session_ttl_secs" => cfg.set_session_ttl_secs(parse_int(key, value)?),
+        "stale_after_secs" => cfg.set_stale_after_secs(parse_int(key, value)?),
         "max_sessions" => cfg.max_sessions = parse_int(key, value)? as usize,
         "detect_errors" => cfg.detect_errors = parse_bool(value)?,
         // 上の `design` と同じ判断で、1 件でも壊れていたら書かない（`parse_ignore`）。
@@ -871,6 +913,9 @@ struct RawConfig {
     done_ttl_secs: u64,
     #[serde(default = "default_session_ttl_secs")]
     session_ttl_secs: u64,
+    /// 書いていない既存の設定ファイルは既定の 15 分になる。
+    #[serde(default = "default_stale_after_secs")]
+    stale_after_secs: u64,
     #[serde(default = "default_max_sessions")]
     max_sessions: usize,
     #[serde(default = "default_detect_errors")]
@@ -903,6 +948,9 @@ fn default_done_ttl_secs() -> u64 {
 }
 fn default_session_ttl_secs() -> u64 {
     DEFAULT_SESSION_TTL_SECS
+}
+fn default_stale_after_secs() -> u64 {
+    DEFAULT_STALE_AFTER_SECS
 }
 fn default_max_sessions() -> usize {
     DEFAULT_MAX_SESSIONS
@@ -979,6 +1027,7 @@ fn validate_and_build(raw: &RawConfig) -> Result<Config, String> {
         dock_y: validate_dock_coord("dock_y", raw.dock_y)?,
         done_ttl_ms: raw.done_ttl_secs.saturating_mul(1000),
         session_ttl_ms: raw.session_ttl_secs.saturating_mul(1000),
+        stale_after_ms: raw.stale_after_secs.saturating_mul(1000),
         max_sessions: raw.max_sessions,
         detect_errors: raw.detect_errors,
         ignore,
@@ -1016,6 +1065,7 @@ mod tests {
         assert_eq!(cfg.compact_flock, CompactMode::Auto);
         assert_eq!(cfg.done_ttl_ms(), 180_000);
         assert_eq!(cfg.session_ttl_ms(), 28_800_000);
+        assert_eq!(cfg.stale_after_ms(), 900_000);
         assert_eq!(cfg.max_sessions, 12);
         assert!(
             !cfg.detect_errors,
@@ -1132,6 +1182,27 @@ detect_errors = true
         assert_eq!(load(&p).unwrap().compact_flock, CompactMode::Auto);
     }
 
+    /// この設定を足す前に書かれた `config.toml` は、既定の 15 分で読める
+    /// （行が無いだけで daemon が既定へ落ちてはいけない）。
+    #[test]
+    fn a_config_without_stale_after_uses_the_default() {
+        let dir = TempDir::new().unwrap();
+        let p = write_config(
+            &dir,
+            "placement = \"bar\"\ndesign = \"egg\"\nmax_sessions = 12\n",
+        );
+        assert_eq!(load(&p).unwrap().stale_after_ms(), 900_000);
+    }
+
+    /// 下限より短い値は書く時点で止める。数十秒にすると、普通のツール実行の
+    /// 最中に「アイドル」へ落ちる。
+    #[test]
+    fn a_stale_after_shorter_than_a_tool_run_is_refused() {
+        let mut cfg = builtin_default();
+        assert!(set_field(&mut cfg, "stale_after_secs", "5", &faces()).is_err());
+        assert!(set_field(&mut cfg, "stale_after_secs", "60", &faces()).is_ok());
+    }
+
     #[test]
     fn compact_flock_round_trips_through_from_str() {
         for m in [CompactMode::Auto, CompactMode::Always, CompactMode::Never] {
@@ -1173,6 +1244,7 @@ detect_errors = true
         cfg.compact_flock = CompactMode::Never;
         cfg.set_done_ttl_secs(42);
         cfg.set_session_ttl_secs(4242);
+        cfg.set_stale_after_secs(600);
         cfg.max_sessions = 3;
         // 既定と違う値にして、往復で実際に保持されることを見る。
         cfg.detect_errors = true;
@@ -1409,6 +1481,7 @@ detect_errors = true
         cfg.compact_flock = CompactMode::Always;
         cfg.set_done_ttl_secs(42);
         cfg.set_session_ttl_secs(4242);
+        cfg.set_stale_after_secs(600);
         cfg.max_sessions = 3;
         cfg.detect_errors = true;
         cfg.dock_x = Some(687.25);

@@ -2,8 +2,10 @@
 //!
 //! - 直近ターンのエラー判定（`last_turn_errored`）— `Stop` hook のときだけ呼ばれる
 //! - セッションタイトル（`session_title`）— hook payload に無い唯一の入手経路
+//! - 最終更新時刻（`activity_of`）— hook を取りこぼした状態を見つける手掛かり
 //!
-//! どちらも全文を読むとコストがかさむため、**末尾だけを見る**。
+//! 前 2 つは全文を読むとコストがかさむため、**末尾だけを見る**。3 つめは中身を
+//! 一切読まず mtime だけを見る（そのぶん形式変更に強い）。
 //!
 //! **これは補助手段であって第一手段ではない。** API エラーで終わったターンは
 //! `Stop` ではなく `StopFailure` を出すので、`Stop` を起点にするこの経路は
@@ -20,6 +22,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -157,6 +160,61 @@ fn clean_title(raw: Option<String>) -> Option<String> {
         return None;
     }
     Some(normalized.chars().take(MAX_TITLE_CHARS).collect())
+}
+
+// ---------------------------------------------------------------------------
+// 最終更新時刻
+// ---------------------------------------------------------------------------
+
+/// メインスレッドの transcript に最後に何かが書かれた時刻（epoch ms）。
+/// 開けない・時刻が読めないなら `None`（＝判定材料なし）。
+///
+/// 中身は読まない。**hook を取りこぼしたかどうかを知るのに必要なのは、
+/// 何が書かれたかではなく最後に書かれたのがいつかだけ**なので、未文書の
+/// JSONL 形式に依存せずに済む。`Session::settle` が使う。
+pub fn last_write(transcript: &str) -> Option<u64> {
+    mtime_ms(Path::new(transcript))
+}
+
+/// ファイルの最終更新時刻（epoch ms）。開けない・時刻が読めないなら `None`。
+fn mtime_ms(path: &Path) -> Option<u64> {
+    let m = std::fs::metadata(path).ok()?.modified().ok()?;
+    to_epoch_ms(m)
+}
+
+/// そのセッションのサブエージェントが最後に何かを書いた時刻（epoch ms）。
+///
+/// Claude Code は transcript から拡張子を外したディレクトリの下、
+/// `subagents/agent-<agentId>.jsonl` に 1 匹 1 ファイルで書く。Task で起こした
+/// サブエージェントも in-process の teammate も同じ場所に出る。
+///
+/// **`agent_id` とファイル名は突き合わせない。** teammate の `agent_id` は
+/// ファイル名に現れないことがあるので（実測 · Claude Code 2.1.220）、突き合わせ
+/// ようとすると生きている teammate を見失う。ディレクトリの中で一番新しい
+/// mtime だけを見れば、id を知らなくても「まだ誰か書いているか」は分かる。
+///
+/// ディレクトリが無ければ `None` ＝ 判定材料なし（「サブエージェントは居ない」
+/// と読んではいけない — transcript のパスが動いた場合と区別がつかない）。
+///
+/// **ここだけディレクトリを読む**ので、`Session::settle` は答えが結論を変える
+/// ときにしか呼ばない（lead が書いているうちは呼ばれない）。
+pub fn last_subagent_write(transcript: &str) -> Option<u64> {
+    let dir = Path::new(transcript).with_extension("").join("subagents");
+    let mut newest: Option<u64> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "jsonl") {
+            continue;
+        }
+        if let Some(ms) = mtime_ms(&path) {
+            newest = Some(newest.map_or(ms, |n: u64| n.max(ms)));
+        }
+    }
+    newest
+}
+
+fn to_epoch_ms(t: SystemTime) -> Option<u64> {
+    Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +466,77 @@ mod tests {
         );
         let p = write_fixture(&dir, "t.jsonl", &content);
         assert_eq!(session_title(&p, "s1").as_deref(), Some("still readable"));
+    }
+
+    // ---- last_write / last_subagent_write ------------------------------------
+
+    /// mtime を指定して書く。鮮度の判定は時刻の差なので、テストは now からの
+    /// 相対で作らないと「速いマシンでは通るが遅いマシンでは落ちる」になる。
+    fn write_at(path: &Path, ms_ago: u64) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let f = fs::File::create(path).unwrap();
+        let t = SystemTime::now() - std::time::Duration::from_millis(ms_ago);
+        f.set_modified(t).unwrap();
+    }
+
+    fn ms_ago(t: Option<u64>) -> Option<u64> {
+        let now = to_epoch_ms(SystemTime::now()).unwrap();
+        t.map(|t| now.saturating_sub(t))
+    }
+
+    fn path_str(p: &Path) -> String {
+        p.display().to_string()
+    }
+
+    #[test]
+    fn a_transcript_that_is_gone_has_no_last_write() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("390e7702.jsonl");
+        assert_eq!(last_write(&path_str(&missing)), None);
+        assert_eq!(last_subagent_write(&path_str(&missing)), None);
+    }
+
+    #[test]
+    fn the_lead_transcripts_last_write_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let t = dir.path().join("390e7702.jsonl");
+        write_at(&t, 90_000);
+        let lead = ms_ago(last_write(&path_str(&t))).expect("lead の時刻が取れること");
+        assert!((85_000..95_000).contains(&lead), "{lead}ms ago");
+        assert_eq!(
+            last_subagent_write(&path_str(&t)),
+            None,
+            "subagents ディレクトリが無ければ証拠なし"
+        );
+    }
+
+    /// サブエージェントは 1 匹 1 ファイル。**一番新しいものだけ**が「まだ誰か
+    /// 書いているか」の答えなので、古いファイルに引きずられてはいけない。
+    #[test]
+    fn the_newest_subagent_transcript_wins() {
+        let dir = TempDir::new().unwrap();
+        let t = dir.path().join("390e7702.jsonl");
+        write_at(&t, 600_000);
+        let subs = dir.path().join("390e7702").join("subagents");
+        write_at(&subs.join("agent-aold-1111.jsonl"), 3_600_000);
+        write_at(&subs.join("agent-anew-2222.jsonl"), 30_000);
+        write_at(&subs.join("agent-amid-3333.jsonl"), 300_000);
+
+        let agents = ms_ago(last_subagent_write(&path_str(&t))).expect("agents の時刻が取れること");
+        assert!((25_000..35_000).contains(&agents), "{agents}ms ago");
+    }
+
+    /// `.meta.json` はエージェントを起こしたときに 1 度書かれるだけで、活動の
+    /// 証拠ではない。これを数えると、死んだサブエージェントが生きて見える。
+    #[test]
+    fn only_jsonl_files_count_as_subagent_activity() {
+        let dir = TempDir::new().unwrap();
+        let t = dir.path().join("390e7702.jsonl");
+        write_at(&t, 60_000);
+        let subs = dir.path().join("390e7702").join("subagents");
+        write_at(&subs.join("agent-amigrate-77fb.meta.json"), 1_000);
+
+        assert_eq!(last_subagent_write(&path_str(&t)), None);
     }
 
     /// タイトル行はメタ情報として繰り返し追記されるが、tail に届かないほど

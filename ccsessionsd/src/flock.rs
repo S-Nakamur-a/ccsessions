@@ -340,6 +340,9 @@ pub fn demo_sessions(now: u64) -> Vec<Session> {
         error_kind: None,
         // デモのセッションに持ち主は居ない。pid 無し ＝ 生存確認の対象外。
         pid: None,
+        // transcript も無い ＝ `settle` の判定対象外（デモの 6 状態が鮮度で
+        // 均されてしまうと、見た目の確認に使えない）。
+        transcript_path: None,
         agents: agents
             .into_iter()
             .map(|(n, r, st)| Agent {
