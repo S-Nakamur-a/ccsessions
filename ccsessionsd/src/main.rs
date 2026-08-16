@@ -907,6 +907,16 @@ fn poll_loop(proxy: EventLoopProxy<AppEvent>, mut cfg: Config, demo: bool) {
         } else {
             store::list_live(now, cfg.session_ttl_ms(), cfg.max_sessions, &cfg.ignore).shown
         };
+        let settled = settle_stale_sessions(
+            &mut list,
+            last.as_deref(),
+            now,
+            cfg.stale_after_ms(),
+            ccsessions_core::transcript::last_write,
+        );
+        for line in settled {
+            eprintln!("ccsessionsd: {line}");
+        }
         sort_for_display(&mut list);
         let list: Arc<[Session]> = Arc::from(list);
 
@@ -916,6 +926,53 @@ fn poll_loop(proxy: EventLoopProxy<AppEvent>, mut cfg: Config, demo: bool) {
             let _ = proxy.send_event(AppEvent::Sessions(list));
         }
     }
+}
+
+/// hook を取りこぼして固まった状態を、transcript の鮮度で均す（`Session::settle`）。
+/// デモのセッションには transcript が無いので、そちらは素通りする。
+///
+/// 均したことはログに残す（返した行を呼び出し側が出す）。表示が実態と違って見えた
+/// とき、画面収録権限が無い環境ではログでしか「ストアが嘘だったのか / ここが
+/// 均したのか」を切り分けられない。ただし固まったセッションは均された状態が
+/// 何ティックも続くので、**前回送った一覧から状態が変わったときだけ**書く
+/// （毎ティック出すとログが埋まる）。
+///
+/// `last_write` を引数で受け取るのは、ファイルを置かずにテストできるようにするため
+/// （`Session::dead_reason` が生存確認を受け取るのと同じ理由）。本番では
+/// `transcript::last_write` を渡す。サブエージェント側は `settle` が必要なときだけ
+/// 呼ぶので、ここでは触らない。
+fn settle_stale_sessions(
+    list: &mut [Session],
+    prev: Option<&[Session]>,
+    now: u64,
+    stale_after_ms: u64,
+    last_write: impl Fn(&str) -> Option<u64>,
+) -> Vec<String> {
+    let mut reports = Vec::new();
+    for s in list.iter_mut() {
+        let lead = s.transcript_path.as_deref().and_then(&last_write);
+        let Some(from) = s.settle(
+            lead,
+            ccsessions_core::transcript::last_subagent_write,
+            now,
+            stale_after_ms,
+        ) else {
+            continue;
+        };
+        let already_reported = prev
+            .and_then(|p| p.iter().find(|x| x.id == s.id))
+            .is_some_and(|x| x.state == s.state);
+        if !already_reported {
+            reports.push(format!(
+                "settled session {} ({}) — {} -> {}; its transcript went quiet",
+                s.name,
+                s.id,
+                from.as_str(),
+                s.state.as_str()
+            ));
+        }
+    }
+    reports
 }
 
 /// 死んだセッションのファイルを消し、**消したものを必ずログに残す**。
@@ -960,4 +1017,86 @@ fn faces_stamp(dir: &std::path::Path) -> Option<(usize, std::time::SystemTime)> 
         }
     }
     Some((count, newest.unwrap_or(std::time::UNIX_EPOCH)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ccsessions_core::session::SessionState;
+
+    fn session(id: &str, state: SessionState) -> Session {
+        Session {
+            id: id.into(),
+            name: id.into(),
+            title: None,
+            cwd: format!("/x/{id}"),
+            state,
+            since: 0,
+            updated: 0,
+            agents: vec![],
+            main_stopped: true,
+            error_kind: None,
+            pid: None,
+            transcript_path: Some(format!("/x/{id}.jsonl")),
+        }
+    }
+
+    /// 設定から来るしきい値。既定値そのものを使うことで、poller が
+    /// `cfg.stale_after_ms()` を渡している配線もここで一緒に固定される。
+    fn stale_after() -> u64 {
+        config::builtin_default().stale_after_ms()
+    }
+
+    /// 固まったセッションは均された状態が何ティックも続く。同じことを毎回
+    /// 書くとログが埋まって、他の 1 行（掃除・設定エラー）が埋もれる。
+    #[test]
+    fn a_settled_session_is_reported_once_not_every_tick() {
+        // 一度も書かれていない transcript。サブエージェント側は存在しない
+        // ディレクトリになるので、本物の `last_subagent_write` が None を返す。
+        let quiet = |_: &str| Some(0);
+        let now = stale_after() * 2;
+
+        let mut first = vec![session("s1", SessionState::Working)];
+        let reports = settle_stale_sessions(&mut first, None, now, stale_after(), quiet);
+        assert_eq!(reports.len(), 1, "初回は出す");
+        assert!(reports[0].contains("working -> idle"), "{}", reports[0]);
+        assert_eq!(first[0].state, SessionState::Idle);
+
+        // 直前に送った一覧（＝均された姿）と見比べれば、2 回目は黙る。
+        let mut second = vec![session("s1", SessionState::Working)];
+        let reports = settle_stale_sessions(&mut second, Some(&first), now, stale_after(), quiet);
+        assert!(reports.is_empty(), "2 ティック目は黙る: {reports:?}");
+        assert_eq!(second[0].state, SessionState::Idle, "均すのは続ける");
+    }
+
+    /// 均されなかったセッションについては何も言わない（正常時は無音）。
+    #[test]
+    fn a_healthy_session_produces_no_log_line() {
+        let now = stale_after() * 2;
+        let busy = move |_: &str| Some(now);
+        let mut list = vec![session("s1", SessionState::Working)];
+        let reports = settle_stale_sessions(&mut list, None, now, stale_after(), busy);
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(list[0].state, SessionState::Working);
+    }
+
+    /// しきい値を `session_ttl_secs` まで伸ばせば、掃除の方が先に来るので実質 off。
+    /// 「誤って idle に落ちるので止めたい」への逃げ道がここ。
+    #[test]
+    fn raising_the_threshold_turns_settling_off() {
+        let cfg = config::builtin_default();
+        // 掃除される寸前まで黙っているセッション。しきい値を保険 TTL まで
+        // 上げてあれば、生きているあいだは一度も均されない。
+        let quiet = |_: &str| Some(1);
+        let mut list = vec![session("s1", SessionState::Working)];
+        let reports = settle_stale_sessions(
+            &mut list,
+            None,
+            cfg.session_ttl_ms(),
+            cfg.session_ttl_ms(),
+            quiet,
+        );
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(list[0].state, SessionState::Working);
+    }
 }

@@ -43,6 +43,13 @@ hook は `Notification` / `PermissionRequest` / `SubagentStart` / `SubagentStop`
 同じ）と突き合わせて、まだ走っているものだけを残す
 （[`adr/0024`](adr/0024-stop-is-not-the-end-of-subagents.md)）。
 
+**hook が落ちたときの受け止めだけは transcript を使う。** 届かなかった hook は次の
+hook まで状態を固まらせ、`Stop` は lead が次に喋るまで来ないので、実測で数時間ずれる。
+そこで表示に出す直前、transcript ファイルの **mtime だけ**を見て「動いていると主張して
+いるのに何も動いていない」セッションを落とす（`Session::settle`）。中身は読まないので
+JSONL の形が変わっても壊れず、ストアにも書き戻さない
+（[`adr/0029`](adr/0029-settle-stale-state-from-transcript.md)）。
+
 hook が守る契約（exit 0・stdout に書かない・timeout）は
 [`invariants.md`](invariants.md#hook) にある。**表示ツールがユーザの権限判断や
 プロンプトを壊さないための安全装置**なので、イベントを足すときは必ず読むこと。

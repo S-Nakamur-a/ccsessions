@@ -168,6 +168,35 @@ read-modify-write 全体ではない。
   枠の前で外すので、1 件隠せば別のセッションが 1 件繰り上がる。`ccsessions list` の
   「N 件を非表示」も `doctor` の `stale` 計数もこの数を直接使う。
 
+### `settle` は表示だけを均す。書き戻さない・`WaitUser` は落とさない
+
+hook が落ちて固まった状態を、transcript の mtime で「もう動いていない」と分かるものだけ
+落とす（[ADR 0029](adr/0029-settle-stale-state-from-transcript.md)）。しきい値は
+`stale_after_secs`（既定 15 分）で、**`session_ttl_secs` まで上げれば掃除の方が先に来る
+＝ 実質 off**。守る点は 3 つ。
+
+- **ストアに書き戻さない。** `store::list_live` の後ろで、poller と `ccsessions list` が
+  各自メモリ上のコピーに当てる。書き戻すと、判定が誤ったときに hook 由来の状態を
+  恒久的に壊す（表示だけなら真実はファイルに残り、次の hook で戻る）。**ストアの
+  書き手は hook と `sweep` だけ**という形もこれで保たれる。あわせて `since` と
+  `updated` も動かさない — 前者は経過時間の捏造になり、後者は TTL 掃除の基準なので
+  動かすと死んだセッションを延命する。番人は
+  `session.rs::settling_moves_neither_since_nor_updated`。
+- **`WaitUser` は絶対に落とさない。** ユーザを待っているあいだ transcript が止まるのは
+  正常で、均すと本物の「判断待ち」が黙って消える。番人は
+  `session.rs::a_session_waiting_for_the_user_is_never_settled`。
+- **判定材料が無ければ触らない。** `transcript_path` が無いセッション（`ccsessions set`
+  由来・旧バージョンのファイル・デモ）と、`subagents/` が見つからない `WaitAgent` は
+  素通しする。とくに後者を「サブエージェントが死んだ」と読むと、`agent_id` が
+  ファイル名に現れない teammate を生きているのに消すことになる（だから **`agent_id` と
+  ファイル名は突き合わせず**、ディレクトリの中で一番新しい mtime だけを見る）。
+  番人は `session.rs::a_wait_agent_session_whose_subagents_are_still_writing_is_left_alone`。
+- **サブエージェント側の証拠は `settle` が必要になった時点で数える。** 集めるのは
+  ディレクトリ読みで、poller は 500ms ごとに全セッションでここを通る。**「いつ数えるか」の
+  条件を集める側にも書かない** — 条件が増えたときに集め漏れると、`settle` からは
+  「証拠なし」と区別がつかず黙って効かなくなる。番人は
+  `session.rs::a_session_that_is_still_writing_never_looks_at_its_subagents`。
+
 ### `Session::set_state` は状態が変わったときだけ `since` を更新する
 
 再通知で経過時間の起点が戻らないため。あわせて **`Error` 以外へ遷移したら `error_kind`

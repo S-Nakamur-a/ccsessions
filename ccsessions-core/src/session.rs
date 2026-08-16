@@ -178,6 +178,13 @@ pub struct Session {
     /// 親 pid を特定できなかった場合が該当し、いずれも TTL だけで判断する。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// Claude Code がこのセッションの transcript を書いているパス。
+    ///
+    /// hook payload に毎回来る。**中身ではなく更新時刻を使う** — hook を
+    /// 取りこぼしたときに、状態が嘘になっていることをここから見つける
+    /// （`settle`）。取れなければ `None` で、そのときは何も判定しない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
 }
 
 /// セッションが「生きていない」と判断された理由。
@@ -261,6 +268,76 @@ impl Session {
         } else {
             self.state
         }
+    }
+
+    /// hook を取りこぼして固まった状態を、transcript の鮮度で均す。
+    /// 変えたときは**元の状態**を返す（呼び出し側がログに出せるように）。
+    ///
+    /// 見るのは「その状態が主張している活動」に対応するファイルだけ。`Working`
+    /// はメインスレッドの活動を主張しているので lead の transcript で、
+    /// `WaitAgent` はサブエージェントの活動を主張しているので `subagents/` の
+    /// ファイルで検証する。**検証に使うファイルが無ければ何もしない。**
+    ///
+    /// `WaitUser` は落とさない。ユーザを待っているあいだ transcript が止まるのは
+    /// 正常で、ここを均すと本物の「判断待ち」が消える。
+    ///
+    /// **表示に出す直前に呼ぶもので、ストアには書き戻さない。** 判定が誤っていても
+    /// 真実はセッションファイルに残っていて、次の hook で戻る。
+    ///
+    /// `since` と `updated` は動かさない。前者を動かすと経過時間の捏造になり、
+    /// 後者は TTL 掃除の基準なので、動かすと死んだセッションを延命してしまう
+    /// （そのため `set_state` は通さず状態だけ差し替える）。
+    ///
+    /// 引数は 2 つの「最後に何かが書かれた時刻」（epoch ms、取れなければ `None`）。
+    /// `lead_written` はメインスレッドの transcript で、`stat` 1 回なので先に渡す。
+    /// `last_subagent_write` は**ディレクトリを読む必要があるので関数で受け取り、
+    /// 答えが結論を変えるときだけ呼ぶ** — poller は 500ms ごとに全セッションで
+    /// これを通るので、lead が書いている限り数えない。呼ぶか呼ばないかの判断が
+    /// 下の `match` の中だけにあるので、条件が増えても集める側とずれない。
+    pub fn settle(
+        &mut self,
+        lead_written: Option<u64>,
+        last_subagent_write: impl FnOnce(&str) -> Option<u64>,
+        now: u64,
+        stale_after_ms: u64,
+    ) -> Option<SessionState> {
+        let fresh =
+            |written: Option<u64>| written.is_some_and(|t| now.saturating_sub(t) < stale_after_ms);
+        let lead_fresh = fresh(lead_written);
+        let from = self.state;
+        let agents_written = || match self.transcript_path.as_deref() {
+            Some(p) => last_subagent_write(p),
+            None => None,
+        };
+
+        match from {
+            SessionState::Working => {
+                if lead_written.is_none() || lead_fresh {
+                    return None;
+                }
+                // lead は黙っている。動いているサブエージェントが居るなら
+                // 「何も起きていない」ではないので、ここで初めて数える。
+                if fresh(agents_written()) {
+                    return None;
+                }
+                self.state = SessionState::Idle;
+            }
+            SessionState::WaitAgent => {
+                let agents = agents_written();
+                if agents.is_none() || fresh(agents) {
+                    return None;
+                }
+                self.state = if lead_fresh {
+                    SessionState::Working
+                } else {
+                    SessionState::Idle
+                };
+            }
+            _ => return None,
+        }
+        // 残っている agents は、待つ相手が居ないと分かった時点で残骸。
+        self.agents.clear();
+        Some(from)
     }
 
     /// `name` の最初の `-` までの部分（デザイン仕様: `name.split('-')[0]`）。
@@ -368,6 +445,7 @@ mod tests {
             main_stopped: false,
             error_kind: None,
             pid: None,
+            transcript_path: None,
         }
     }
 
@@ -557,6 +635,175 @@ mod tests {
             s.display_state(1000 + 999_999_999, 180_000),
             SessionState::Working
         );
+    }
+
+    // ---- settle --------------------------------------------------------------
+
+    /// 「いま」を固定して、そこから遡った時刻で証拠を組む小道具。
+    /// 実際の epoch ms と同じ桁にしてあるのは、`ago` の引き算が負にならないため。
+    const NOW: u64 = 1_700_000_000_000;
+    /// `settle` はしきい値を引数で受けるので、テストは設定の既定値
+    /// （`stale_after_secs`）に縛られない。読みやすい 15 分を使う。
+    const STALE: u64 = 15 * 60 * 1000;
+
+    fn ago(ms: u64) -> Option<u64> {
+        Some(NOW - ms)
+    }
+
+    /// 2 つの証拠を渡して均す。`settle` はサブエージェント側を `transcript_path`
+    /// 経由でしか引かないので、それも入れておく。
+    fn settle(s: &mut Session, lead: Option<u64>, agents: Option<u64>) -> Option<SessionState> {
+        s.transcript_path = Some("/x/s1.jsonl".into());
+        s.settle(lead, |_| agents, NOW, STALE)
+    }
+
+    fn with_agents(state: SessionState, n: usize) -> Session {
+        let mut s = session(state, NOW - STALE, NOW - STALE);
+        s.agents = (0..n)
+            .map(|i| Agent {
+                name: "teammate".into(),
+                role: String::new(),
+                state: SessionState::Working,
+                id: format!("ag-{i}"),
+            })
+            .collect();
+        s
+    }
+
+    #[test]
+    fn a_working_session_whose_transcript_went_quiet_is_shown_as_idle() {
+        let mut s = session(SessionState::Working, 0, 0);
+        assert_eq!(
+            settle(&mut s, ago(STALE), None),
+            Some(SessionState::Working)
+        );
+        assert_eq!(s.state, SessionState::Idle);
+    }
+
+    #[test]
+    fn a_working_session_that_is_still_writing_is_left_alone() {
+        let mut s = session(SessionState::Working, 0, 0);
+        assert_eq!(settle(&mut s, ago(STALE - 1), None), None);
+        assert_eq!(s.state, SessionState::Working);
+    }
+
+    /// lead が長いツール実行で黙っていても、サブエージェントが書いているなら
+    /// 「何も起きていない」ではない。
+    #[test]
+    fn a_quiet_working_session_is_left_alone_while_a_subagent_writes() {
+        let mut s = session(SessionState::Working, 0, 0);
+        assert_eq!(settle(&mut s, ago(STALE * 2), ago(60_000)), None);
+        assert_eq!(s.state, SessionState::Working);
+    }
+
+    /// ADR 0024 の本題（lead は終わったがサブエージェントは走り続けている）を
+    /// 均してはいけない。
+    #[test]
+    fn a_wait_agent_session_whose_subagents_are_still_writing_is_left_alone() {
+        let mut s = with_agents(SessionState::WaitAgent, 2);
+        assert_eq!(settle(&mut s, ago(STALE * 4), ago(30_000)), None);
+        assert_eq!(s.state, SessionState::WaitAgent);
+        assert_eq!(s.agents.len(), 2, "生きている待ち相手を消してはいけない");
+    }
+
+    /// 実測したずれ（`SubagentStop` を取りこぼし、残骸のまま lead が働いていた）。
+    #[test]
+    fn a_wait_agent_session_with_dead_subagents_follows_a_working_lead() {
+        let mut s = with_agents(SessionState::WaitAgent, 8);
+        assert_eq!(
+            settle(&mut s, ago(10_000), ago(STALE * 20)),
+            Some(SessionState::WaitAgent)
+        );
+        assert_eq!(s.state, SessionState::Working);
+        assert!(s.agents.is_empty(), "残骸は表示から外す");
+    }
+
+    #[test]
+    fn a_wait_agent_session_goes_idle_when_nothing_is_writing_at_all() {
+        let mut s = with_agents(SessionState::WaitAgent, 3);
+        assert_eq!(
+            settle(&mut s, ago(STALE * 2), ago(STALE * 2)),
+            Some(SessionState::WaitAgent)
+        );
+        assert_eq!(s.state, SessionState::Idle);
+        assert!(s.agents.is_empty());
+    }
+
+    /// `subagents/` が無ければ「サブエージェントが死んだ」証拠にはならない
+    /// （transcript のパスが動いた場合と区別がつかない）。
+    #[test]
+    fn a_wait_agent_session_is_left_alone_without_any_subagent_evidence() {
+        let mut s = with_agents(SessionState::WaitAgent, 2);
+        assert_eq!(settle(&mut s, ago(10_000), None), None);
+        assert_eq!(s.state, SessionState::WaitAgent);
+        assert_eq!(s.agents.len(), 2);
+    }
+
+    /// ユーザを待っているあいだ transcript が止まるのは正常。ここを均すと
+    /// 本物の「判断待ち」が消える。
+    #[test]
+    fn a_session_waiting_for_the_user_is_never_settled() {
+        let mut s = session(SessionState::WaitUser, 0, 0);
+        assert_eq!(settle(&mut s, ago(STALE * 100), None), None);
+        assert_eq!(s.state, SessionState::WaitUser);
+    }
+
+    #[test]
+    fn resting_and_finished_states_are_never_settled() {
+        for state in [
+            SessionState::Idle,
+            SessionState::Done,
+            SessionState::Error,
+            SessionState::WaitUser,
+        ] {
+            let mut s = session(state, 0, 0);
+            let quiet = ago(STALE * 100);
+            assert_eq!(
+                settle(&mut s, quiet, quiet),
+                None,
+                "{state:?} を均してはいけない"
+            );
+            assert_eq!(s.state, state);
+        }
+    }
+
+    /// 旧バージョンが書いたファイル・`ccsessions set` で差し込んだセッションには
+    /// transcript が無い。判定材料が無いので触らない。
+    #[test]
+    fn a_session_without_any_transcript_is_left_alone() {
+        let mut s = with_agents(SessionState::WaitAgent, 1);
+        assert_eq!(s.settle(None, |_| None, NOW, STALE), None);
+        assert_eq!(s.state, SessionState::WaitAgent);
+
+        let mut w = session(SessionState::Working, 0, 0);
+        assert_eq!(w.settle(None, |_| None, NOW, STALE), None);
+        assert_eq!(w.state, SessionState::Working);
+    }
+
+    /// サブエージェントの証拠を集めるにはディレクトリを読む必要がある。poller は
+    /// 500ms ごとに全セッションでここを通るので、**答えが結論を変えないときは
+    /// 呼ばない**（lead が書いていれば、サブエージェントが何をしていても作業中）。
+    #[test]
+    fn a_session_that_is_still_writing_never_looks_at_its_subagents() {
+        let asked = std::cell::Cell::new(false);
+        let count = |_: &str| {
+            asked.set(true);
+            None
+        };
+        let mut s = session(SessionState::Working, 0, 0);
+        s.transcript_path = Some("/x/s1.jsonl".into());
+        s.settle(ago(60_000), count, NOW, STALE);
+        assert!(!asked.get(), "lead が書いているあいだは数えなくてよい");
+    }
+
+    /// 経過時間の起点と TTL 掃除の基準は動かさない。前者を動かすと表示が捏造に
+    /// なり、後者を動かすと死んだセッションを延命してしまう。
+    #[test]
+    fn settling_moves_neither_since_nor_updated() {
+        let mut s = session(SessionState::Working, 111, 222);
+        assert!(settle(&mut s, ago(STALE), None).is_some());
+        assert_eq!(s.since, 111);
+        assert_eq!(s.updated, 222);
     }
 
     // ---- short_name ----------------------------------------------------------

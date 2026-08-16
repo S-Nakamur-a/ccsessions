@@ -35,7 +35,7 @@ crate / モジュール境界で分離する**のが全体の設計原理。デ�
 
 | module | 役割 |
 |---|---|
-| `session.rs` | 状態モデルと表示派生 |
+| `session.rs` | 状態モデルと表示派生（hook 取りこぼしを均す `settle` もここ） |
 | `event.rs` | hook payload → 状態遷移の**純関数 reducer**（I/O 無し） |
 | `store.rs` / `lock.rs` | 1 セッション 1 ファイル・atomic write / 並列 hook 間の `flock` |
 | `process.rs` | 持ち主 pid の生存確認（`kill` は POSIX、ゾンビ判定は macOS 固有） |
@@ -43,7 +43,7 @@ crate / モジュール境界で分離する**のが全体の設計原理。デ�
 | `ignore/` | 一覧から外す条件（`parse` 検証 / `glob` 照合）。**表示のフィルタで、生死ではない** |
 | `face/` | 顔のデータモデル（`spec` / `parse` / `validate` / `registry` / `svg` / `golden` / `palette`）。**色も顔が状態ごとに持つ**（`[colors.<状態>]`） |
 | `face/builder/` | キャラクタービルダー（`parts` パーツの表 / `shape` 幾何 / `emit` TOML 生成） |
-| `transcript.rs` | transcript の tail 読み。エラー判定（補助手段・既定 off）とセッションタイトル |
+| `transcript.rs` | transcript の tail 読み。エラー判定（補助手段・既定 off）とセッションタイトル。**mtime だけを見る `last_write` / `last_subagent_write`** |
 
 **ccsessions** — CLI 兼 hook producer。`hook.rs` が stdin の JSON を `reduce` に通して
 store を更新する。`settings_json.rs` は `~/.claude/settings.json` を**読むだけ**
@@ -69,6 +69,7 @@ store を更新する。`settings_json.rs` は `~/.claude/settings.json` を**�
 | **hook は必ず exit 0・stdout に書かない** | 権限を拒否する／ユーザのプロンプトを消す／エージェントのループを止める |
 | **`settings.json` は読むだけ（配線はプラグイン）・matcher 無し** | 他ツールの hook を壊す／そのイベントが一切届かなくなる |
 | **`Stop` でサブエージェントを消さない（`background_tasks` と突き合わせる）** | teammate が働いている間ずっと「完了」→「判断待ち」に見える |
+| **`settle` は表示だけを均す。書き戻さない・`WaitUser` は落とさない** | 誤判定が hook 由来の状態を恒久的に壊す／本物の「判断待ち」が黙って消える |
 | **ストアの書き手は `lock_exclusive` を保持する** | 並列 hook の read-modify-write が後勝ちで消える |
 | **死活は pid で決める（ゾンビは死）。TTL は保険** | 死んだセッションが 8 時間居座り、枠を食う |
 | **`ignore` は `take(max)` の前で外す。`sweep` には効かせない** | 隠したセッションが枠を食って生きているセッションを押し出す／表示のフィルタのはずがファイルを消す |

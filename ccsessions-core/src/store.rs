@@ -318,6 +318,7 @@ mod tests {
             main_stopped: false,
             error_kind: None,
             pid: None,
+            transcript_path: None,
         }
     }
 

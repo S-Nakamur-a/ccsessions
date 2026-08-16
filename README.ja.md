@@ -58,6 +58,8 @@ compact_flock = "auto"   # セッションが増えて入り切らなくなっ�
                          # "auto"（既定）| "always"（常に縮める）| "never"（縮めない）
 done_ttl_secs = 180      # 完了 → アイドルに変わるまで
 session_ttl_secs = 28800 # これだけ無更新なら生き物を消す（保険。下記参照）
+stale_after_secs = 900   # transcript がこれだけ動かなければ、作業中・エージェント待ちを
+                         # アイドルとして見せる（下記参照）
 max_sessions = 12
 detect_errors = false    # Stop 時に transcript を見てエラー終了も判定する（補助手段）
 
@@ -172,11 +174,40 @@ enterprise の managed settings 等でプラグインを入れられない場合
 </details>
 
 <details>
+<summary>hook を取りこぼしたとき（`stale_after_secs`）</summary>
+
+状態の出どころは hook ですが、たまに届きません。多いのはサブエージェントの
+`SubagentStop` です。すると次の hook まで状態が固まり、その次の `Stop` はメインスレッドが
+また喋るまで来ません。実測では、とっくに終わった teammate 8 匹を抱えたまま
+「エージェント待ち」が約 3 時間続きました。
+
+そこで描く直前に、そのセッションの transcript の更新時刻を見ます — メインスレッドは
+`~/.claude/projects/<プロジェクト>/<セッション>.jsonl`、サブエージェントは同じ場所の
+`subagents/` ディレクトリです。**中身は一切読まず、時刻だけを見ます。**
+作業中・エージェント待ちを名乗っているのに `stale_after_secs`（既定 15 分）のあいだ
+何も書かれていなければ、アイドルとして見せ、残骸のエージェントを外します。
+サブエージェントは止まっているがメインスレッドは書いている場合は「作業中」に戻します。
+
+セッションファイルには書き戻しません。中身は hook が書いたままで、次の hook が来れば
+表示も戻ります。**「判断待ち」だけは絶対に触りません** — ユーザを待っている間に
+transcript が止まるのは正常で、ここを均すといちばん見たい状態が消えるからです。
+
+長いツールで誤ってアイドルになるなら `stale_after_secs` を伸ばしてください。
+`session_ttl_secs` まで上げれば実質 off になります。均したことは
+`~/Library/Logs/ccsessions/ccsessionsd.log` に
+`settled session ... — wait_agent -> working` の形で残ります。
+
+これは「嘘をつく時間の頭打ち」であって、正しい状態を復元するものではありません。
+「判断待ち」で固まったセッションは固まったままです（本物の待ちと区別がつかないため）。
+
+</details>
+
+<details>
 <summary>既知の制限</summary>
 
 | 症状 | 原因 | 逃げ方 |
 |---|---|---|
-| ターンを中断（ESC）したときに状態が「作業中」のまま残ります | 中断では `Stop` も `StopFailure` も来ません | 次のプロンプトを送れば戻ります |
+| ターンを中断（ESC）したときに状態が「作業中」のまま残ります | 中断では `Stop` も `StopFailure` も来ません | 次のプロンプトを送れば戻ります（放っておいても `stale_after_secs` でアイドル表示になります） |
 | エラー（`×` 赤）がほとんど出ません | API エラーは `StopFailure` で取りますが、それ以外の失敗は hook から見えません | — |
 | ホバーカードのエージェント行に役割ラベルが出ません | `agent_id` と Agent ツールの `description` を突き合わせる手段が payload にありません | — |
 | バッジは 32 個で頭打ちになります | `event.rs` の `MAX_AGENTS` による意図的な上限です | — |

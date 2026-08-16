@@ -311,8 +311,12 @@ fn notification_means_wait_user(notification_type: Option<&str>) -> bool {
 /// `pid` は**ここでは決めない**（新規は `None`・既存は据え置き）。持ち主の
 /// pid は stdin の JSON ではなく実行環境から取る事実なので、`reduce` を純関数の
 /// まま保つために I/O 層（`ccsessions hook`）が保存直前に押す。
+///
+/// `transcript_path` は逆に payload の中の事実なのでここで押す。resume で場所が
+/// 変わりうるので、来ていれば毎回上書きする（来ていなければ既存値を残す —
+/// パスを失うと `Session::settle` が判定を諦めるため）。
 fn base_session(prev: &Option<Session>, session_id: &str, p: &HookPayload, now: u64) -> Session {
-    match (&p.cwd, prev) {
+    let mut s = match (&p.cwd, prev) {
         (Some(cwd), Some(prev)) => Session {
             cwd: cwd.clone(),
             name: Session::name_from_cwd(cwd),
@@ -321,7 +325,11 @@ fn base_session(prev: &Option<Session>, session_id: &str, p: &HookPayload, now: 
         (Some(cwd), None) => new_session(session_id, cwd, now),
         (None, Some(prev)) => prev.clone(),
         (None, None) => new_session(session_id, "", now),
+    };
+    if let Some(path) = non_empty(p.transcript_path.as_deref()) {
+        s.transcript_path = Some(path);
     }
+    s
 }
 
 fn new_session(session_id: &str, cwd: &str, now: u64) -> Session {
@@ -340,6 +348,8 @@ fn new_session(session_id: &str, cwd: &str, now: u64) -> Session {
         error_kind: None,
         // 持ち主の pid は reducer では決めない（`base_session` の doc 参照）。
         pid: None,
+        // transcript のパスは payload に来るので `base_session` が押す。
+        transcript_path: None,
     }
 }
 
@@ -519,6 +529,7 @@ mod tests {
             main_stopped: false,
             error_kind: None,
             pid: Some(4242),
+            transcript_path: None,
         }
     }
 
@@ -1309,6 +1320,47 @@ mod tests {
         assert_eq!(s.agents[0].name, "general-purpose");
         assert_eq!(s.agents[0].role, "probe agent");
         assert!(s.main_stopped);
+        assert_eq!(
+            s.transcript_path.as_deref(),
+            Some("/Users/x/.claude/projects/p/1f7c9a04.jsonl")
+        );
+    }
+
+    // ---- transcript のパス -----------------------------------------------------------
+
+    /// パスは payload 側の事実なので毎回押し直す（resume で場所が変わりうる）。
+    #[test]
+    fn every_event_records_where_the_transcript_lives() {
+        for event in [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PostToolBatch",
+            "SubagentStart",
+            "Stop",
+        ] {
+            let mut p = payload(event);
+            p.transcript_path = Some("/t/new.jsonl".into());
+            let mut prev = existing(SessionState::Working, 500, 500, vec![]);
+            prev.transcript_path = Some("/t/old.jsonl".into());
+            let s = unwrap_upsert(reduce(Some(prev), &p, 2000, false));
+            assert_eq!(
+                s.transcript_path.as_deref(),
+                Some("/t/new.jsonl"),
+                "{event} がパスを更新していない"
+            );
+        }
+    }
+
+    /// パスを持たない payload で既知のパスを失ってはいけない。失うと
+    /// `Session::settle` が鮮度を判定できなくなる。
+    #[test]
+    fn an_event_without_a_transcript_path_keeps_the_known_one() {
+        let mut prev = existing(SessionState::Working, 500, 500, vec![]);
+        prev.transcript_path = Some("/t/known.jsonl".into());
+        let mut p = payload("Stop");
+        p.transcript_path = None;
+        let s = unwrap_upsert(reduce(Some(prev), &p, 2000, false));
+        assert_eq!(s.transcript_path.as_deref(), Some("/t/known.jsonl"));
     }
 
     // ---- SessionEnd -------------------------------------------------------------------

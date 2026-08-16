@@ -1,7 +1,7 @@
 //! `ccsessions list [--json] [--all]` — 生きているセッションを一覧表示する。
 
 use ccsessions_core::ignore::IgnoreRules;
-use ccsessions_core::{config, lang, now_ms, store};
+use ccsessions_core::{config, lang, now_ms, store, transcript};
 
 pub fn run(args: &[String]) -> i32 {
     let json = args.iter().any(|a| a == "--json");
@@ -23,7 +23,21 @@ pub fn run(args: &[String]) -> i32 {
     };
     let max = if all { usize::MAX } else { cfg.max_sessions };
     let live = store::list_live(now, cfg.session_ttl_ms(), max, &ignore);
-    let sessions = live.shown;
+    let mut sessions = live.shown;
+    // hook を取りこぼして固まった状態を均す。`--json` にも効かせる — この一覧は
+    // 既に pid と ignore で絞ってあり、ストアの生ダンプではないため。
+    for s in &mut sessions {
+        let lead = s
+            .transcript_path
+            .as_deref()
+            .and_then(transcript::last_write);
+        s.settle(
+            lead,
+            transcript::last_subagent_write,
+            now,
+            cfg.stale_after_ms(),
+        );
+    }
 
     if json {
         match serde_json::to_string_pretty(&sessions) {
